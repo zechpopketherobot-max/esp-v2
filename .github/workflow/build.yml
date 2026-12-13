@@ -1,1 +1,977 @@
+name: Build Storage ESP (1.21.11)
 
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+
+      - name: Write project files
+        run: |
+          mkdir -p proj
+          cd proj
+          cat > settings.gradle <<'ESPEOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          ESPEOF
+          cat > gradle.properties <<'ESPEOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Fabric versions for Minecraft 1.21.11
+          minecraft_version=1.21.11
+          loader_version=0.18.4
+          loom_version=1.14-SNAPSHOT
+          fabric_version=0.141.3+1.21.11
+
+          mod_version=1.0.0-mc1.21.11
+          maven_group=com.storageesp
+          archives_base_name=storageesp
+          ESPEOF
+          cat > build.gradle <<'ESPEOF'
+          plugins {
+              id 'fabric-loom' version "${loom_version}"
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          ESPEOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'ESPEOF'
+          {
+            "schemaVersion": 1,
+            "id": "storageesp",
+            "version": "${version}",
+            "name": "Storage ESP",
+            "description": "See chests, barrels, shulkers and more through walls, with a clean config menu.",
+            "authors": ["you"],
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.storageesp.StorageEspMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.1",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          ESPEOF
+          mkdir -p src/main/resources/assets/storageesp/lang
+          cat > src/main/resources/assets/storageesp/lang/en_us.json <<'ESPEOF'
+          {
+            "key.storageesp.menu": "Open Menu",
+            "key.storageesp.toggle": "Toggle ESP",
+            "key.category.storageesp.main": "Storage ESP"
+          }
+          ESPEOF
+          mkdir -p src/main/java/com/storageesp
+          cat > src/main/java/com/storageesp/StorageType.java <<'ESPEOF'
+          package com.storageesp;
+
+          import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+          import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+          import net.minecraft.world.level.block.entity.BlockEntity;
+          import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
+          import net.minecraft.world.level.block.entity.ChestBlockEntity;
+          import net.minecraft.world.level.block.entity.DispenserBlockEntity;
+          import net.minecraft.world.level.block.entity.EnderChestBlockEntity;
+          import net.minecraft.world.level.block.entity.HopperBlockEntity;
+          import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
+          import net.minecraft.world.level.block.entity.TrappedChestBlockEntity;
+
+          public enum StorageType {
+              CHEST("Chest", 0xFFAA00, true),
+              TRAPPED_CHEST("Trapped Chest", 0xFF4444, true),
+              ENDER_CHEST("Ender Chest", 0xAA55FF, true),
+              BARREL("Barrel", 0xC98B4A, true),
+              SHULKER("Shulker Box", 0xFF66CC, true),
+              HOPPER("Hopper", 0x9AA0A6, false),
+              FURNACE("Furnace", 0xFF7A33, false),
+              DISPENSER("Dispenser / Dropper", 0x66CCFF, false),
+              BREWING("Brewing Stand", 0x55FF88, false);
+
+              public final String label;
+              public final int defaultColor;
+              public final boolean defaultOn;
+
+              StorageType(String label, int defaultColor, boolean defaultOn) {
+                  this.label = label;
+                  this.defaultColor = defaultColor;
+                  this.defaultOn = defaultOn;
+              }
+
+              /** Returns null if the block entity isn't a storage type we track. */
+              public static StorageType of(BlockEntity be) {
+                  if (be instanceof TrappedChestBlockEntity) return TRAPPED_CHEST; // must be before ChestBlockEntity
+                  if (be instanceof ChestBlockEntity) return CHEST;
+                  if (be instanceof EnderChestBlockEntity) return ENDER_CHEST;
+                  if (be instanceof BarrelBlockEntity) return BARREL;
+                  if (be instanceof ShulkerBoxBlockEntity) return SHULKER;
+                  if (be instanceof HopperBlockEntity) return HOPPER;
+                  if (be instanceof AbstractFurnaceBlockEntity) return FURNACE;
+                  if (be instanceof DispenserBlockEntity) return DISPENSER; // includes droppers
+                  if (be instanceof BrewingStandBlockEntity) return BREWING;
+                  return null;
+              }
+          }
+          ESPEOF
+          mkdir -p src/main/java/com/storageesp
+          cat > src/main/java/com/storageesp/EspConfig.java <<'ESPEOF'
+          package com.storageesp;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashMap;
+          import java.util.Map;
+
+          public class EspConfig {
+              public boolean enabled = true;
+              public boolean outline = true;
+              public boolean fill = true;
+              public boolean tracers = false;
+              public int range = 96;        // blocks
+              public int fillOpacity = 25;  // percent
+              public Map<String, Boolean> types = new HashMap<>();
+              public Map<String, Integer> colors = new HashMap<>();
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static EspConfig instance;
+
+              private static Path path() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("storageesp.json");
+              }
+
+              public static EspConfig get() {
+                  if (instance == null) load();
+                  return instance;
+              }
+
+              public static void load() {
+                  try {
+                      Path p = path();
+                      if (Files.exists(p)) instance = GSON.fromJson(Files.readString(p), EspConfig.class);
+                  } catch (Exception ignored) {
+                  }
+                  if (instance == null) instance = new EspConfig();
+                  if (instance.types == null) instance.types = new HashMap<>();
+                  if (instance.colors == null) instance.colors = new HashMap<>();
+              }
+
+              public static void save() {
+                  try {
+                      Files.writeString(path(), GSON.toJson(get()));
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              public boolean isOn(StorageType t) {
+                  return types.getOrDefault(t.name(), t.defaultOn);
+              }
+
+              public void setOn(StorageType t, boolean on) {
+                  types.put(t.name(), on);
+              }
+
+              public int color(StorageType t) {
+                  return colors.getOrDefault(t.name(), t.defaultColor);
+              }
+
+              public void setColor(StorageType t, int rgb) {
+                  colors.put(t.name(), rgb);
+              }
+          }
+          ESPEOF
+          mkdir -p src/main/java/com/storageesp
+          cat > src/main/java/com/storageesp/StorageEspMod.java <<'ESPEOF'
+          package com.storageesp;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.multiplayer.ClientLevel;
+          import net.minecraft.client.player.LocalPlayer;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.level.Level;
+          import net.minecraft.world.level.block.ChestBlock;
+          import net.minecraft.world.level.block.entity.BlockEntity;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.level.block.state.properties.ChestType;
+          import net.minecraft.world.level.chunk.LevelChunk;
+          import net.minecraft.world.phys.AABB;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class StorageEspMod implements ClientModInitializer {
+
+              public record Target(AABB box, int rgb) {}
+
+              /** Cached results, refreshed a few times a second, drawn every frame. */
+              public static final List<Target> TARGETS = new ArrayList<>();
+
+              public static KeyMapping MENU_KEY;
+              private static KeyMapping TOGGLE_KEY;
+              private int tickCounter = 0;
+
+              @Override
+              public void onInitializeClient() {
+                  EspConfig.load();
+
+                  KeyMapping.Category category = KeyMapping.Category.register(
+                          Identifier.fromNamespaceAndPath("storageesp", "main"));
+
+                  MENU_KEY = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.storageesp.menu", InputConstants.Type.KEYSYM, InputConstants.KEY_RSHIFT, category));
+                  TOGGLE_KEY = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.storageesp.toggle", InputConstants.Type.KEYSYM, InputConstants.UNKNOWN.getValue(), category));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      while (MENU_KEY.consumeClick()) {
+                          if (client.screen == null) client.setScreen(new EspScreen());
+                      }
+                      while (TOGGLE_KEY.consumeClick()) {
+                          EspConfig cfg = EspConfig.get();
+                          cfg.enabled = !cfg.enabled;
+                          EspConfig.save();
+                      }
+                      if (++tickCounter >= 5) { // ~4x per second
+                          tickCounter = 0;
+                          scan(client);
+                      }
+                  });
+
+                  EspRenderer.init();
+                  ClientLifecycleEvents.CLIENT_STOPPING.register(client -> EspRenderer.close());
+              }
+
+              // ---------------------------------------------------------------- scanning
+
+              private static void scan(Minecraft mc) {
+                  TARGETS.clear();
+                  EspConfig cfg = EspConfig.get();
+                  ClientLevel level = mc.level;
+                  LocalPlayer player = mc.player;
+                  if (level == null || player == null || !cfg.enabled) return;
+
+                  double rangeSq = (double) cfg.range * cfg.range;
+                  double px = player.getX(), py = player.getY(), pz = player.getZ();
+                  int chunkRadius = (cfg.range >> 4) + 1;
+                  int pcx = Mth.floor(px) >> 4;
+                  int pcz = Mth.floor(pz) >> 4;
+
+                  for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
+                      for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
+                          // On the client this returns an empty chunk (no block entities) if it isn't loaded.
+                          LevelChunk chunk = level.getChunk(pcx + dx, pcz + dz);
+
+                          for (BlockEntity be : chunk.getBlockEntities().values()) {
+                              StorageType type = StorageType.of(be);
+                              if (type == null || !cfg.isOn(type)) continue;
+
+                              BlockPos pos = be.getBlockPos();
+                              double ddx = pos.getX() + 0.5 - px;
+                              double ddy = pos.getY() + 0.5 - py;
+                              double ddz = pos.getZ() + 0.5 - pz;
+                              if (ddx * ddx + ddy * ddy + ddz * ddz > rangeSq) continue;
+
+                              AABB box = boxFor(level, pos, be.getBlockState(), type);
+                              if (box != null) TARGETS.add(new Target(box, cfg.color(type)));
+                          }
+                      }
+                  }
+              }
+
+              private static AABB chestBox(BlockPos pos) {
+                  double i = 1.0 / 16.0;
+                  return new AABB(pos.getX() + i, pos.getY(), pos.getZ() + i,
+                          pos.getX() + 1 - i, pos.getY() + 14.0 / 16.0, pos.getZ() + 1 - i);
+              }
+
+              private static AABB union(AABB a, AABB b) {
+                  return new AABB(Math.min(a.minX, b.minX), Math.min(a.minY, b.minY), Math.min(a.minZ, b.minZ),
+                          Math.max(a.maxX, b.maxX), Math.max(a.maxY, b.maxY), Math.max(a.maxZ, b.maxZ));
+              }
+
+              /** Double chests become one merged box (the RIGHT half defers to the LEFT half). */
+              private static AABB boxFor(Level level, BlockPos pos, BlockState st, StorageType type) {
+                  if (type == StorageType.CHEST || type == StorageType.TRAPPED_CHEST || type == StorageType.ENDER_CHEST) {
+                      AABB single = chestBox(pos);
+                      if (st.getBlock() instanceof ChestBlock && st.hasProperty(ChestBlock.TYPE)) {
+                          ChestType ct = st.getValue(ChestBlock.TYPE);
+                          if (ct != ChestType.SINGLE) {
+                              BlockPos other = findPartner(level, pos, st);
+                              if (other != null) {
+                                  if (ct == ChestType.RIGHT) return null;
+                                  return union(single, chestBox(other));
+                              }
+                          }
+                      }
+                      return single;
+                  }
+                  return new AABB(pos).inflate(0.002);
+              }
+
+              private static BlockPos findPartner(Level level, BlockPos pos, BlockState st) {
+                  Direction facing = st.getValue(ChestBlock.FACING);
+                  ChestType ct = st.getValue(ChestBlock.TYPE);
+                  for (Direction d : Direction.Plane.HORIZONTAL) {
+                      if (d.getAxis() == facing.getAxis()) continue;
+                      BlockPos np = pos.relative(d);
+                      BlockState ns = level.getBlockState(np);
+                      if (ns.is(st.getBlock())
+                              && ns.hasProperty(ChestBlock.TYPE)
+                              && ns.getValue(ChestBlock.TYPE) != ChestType.SINGLE
+                              && ns.getValue(ChestBlock.TYPE) != ct
+                              && ns.getValue(ChestBlock.FACING) == facing) {
+                          return np;
+                      }
+                  }
+                  return null;
+              }
+          }
+          ESPEOF
+          mkdir -p src/main/java/com/storageesp
+          cat > src/main/java/com/storageesp/EspRenderer.java <<'ESPEOF'
+          package com.storageesp;
+
+          import com.mojang.blaze3d.buffers.GpuBuffer;
+          import com.mojang.blaze3d.buffers.GpuBufferSlice;
+          import com.mojang.blaze3d.pipeline.RenderPipeline;
+          import com.mojang.blaze3d.platform.DepthTestFunction;
+          import com.mojang.blaze3d.systems.CommandEncoder;
+          import com.mojang.blaze3d.systems.RenderPass;
+          import com.mojang.blaze3d.systems.RenderSystem;
+          import com.mojang.blaze3d.vertex.BufferBuilder;
+          import com.mojang.blaze3d.vertex.ByteBufferBuilder;
+          import com.mojang.blaze3d.vertex.MeshData;
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.blaze3d.vertex.VertexFormat;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.MappableRingBuffer;
+          import net.minecraft.client.renderer.RenderPipelines;
+          import net.minecraft.client.renderer.rendertype.RenderType;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.phys.AABB;
+          import net.minecraft.world.phys.Vec3;
+          import org.joml.Matrix4f;
+          import org.joml.Matrix4fc;
+          import org.joml.Vector3f;
+          import org.joml.Vector4f;
+          import org.lwjgl.system.MemoryUtil;
+
+          import java.util.OptionalDouble;
+          import java.util.OptionalInt;
+
+          /**
+           * Draws translucent boxes / outlines / tracer lines through walls using a custom
+           * render pipeline with the depth test turned off. Based on Fabric's official
+           * "Rendering in the World" example for 1.21.11.
+           */
+          public final class EspRenderer {
+
+              private static final RenderPipeline THROUGH_WALLS = RenderPipelines.register(
+                      RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+                              .withLocation(Identifier.fromNamespaceAndPath("storageesp", "pipeline/through_walls"))
+                              .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+                              .build());
+
+              private static final ByteBufferBuilder ALLOCATOR = new ByteBufferBuilder(RenderType.SMALL_BUFFER_SIZE);
+              private static final Vector4f COLOR_MODULATOR = new Vector4f(1f, 1f, 1f, 1f);
+              private static final Vector3f MODEL_OFFSET = new Vector3f();
+              private static final Matrix4f TEXTURE_MATRIX = new Matrix4f();
+              private static MappableRingBuffer vertexBuffer;
+
+              private EspRenderer() {}
+
+              public static void init() {
+                  WorldRenderEvents.BEFORE_TRANSLUCENT.register(EspRenderer::onRender);
+              }
+
+              public static void close() {
+                  ALLOCATOR.close();
+                  if (vertexBuffer != null) {
+                      vertexBuffer.close();
+                      vertexBuffer = null;
+                  }
+              }
+
+              // ------------------------------------------------------------- extraction
+
+              private static void onRender(WorldRenderContext context) {
+                  EspConfig cfg = EspConfig.get();
+                  if (!cfg.enabled || StorageEspMod.TARGETS.isEmpty()) return;
+                  if (!(cfg.fill || cfg.outline || cfg.tracers)) return;
+
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null) return;
+
+                  PoseStack matrices = context.matrices();
+                  Vec3 cam = context.worldState().cameraRenderState.pos;
+
+                  matrices.pushPose();
+                  matrices.translate(-cam.x, -cam.y, -cam.z);
+                  Matrix4fc m = matrices.last().pose();
+
+                  BufferBuilder b = new BufferBuilder(ALLOCATOR, THROUGH_WALLS.getVertexFormatMode(), THROUGH_WALLS.getVertexFormat());
+
+                  float fillAlpha = cfg.fillOpacity / 100f;
+                  Vec3 look = mc.player.getViewVector(1.0f);
+                  Vec3 start = cam.add(look.scale(0.6));
+
+                  for (StorageEspMod.Target t : StorageEspMod.TARGETS) {
+                      AABB box = t.box();
+                      float r = ((t.rgb() >> 16) & 0xFF) / 255f;
+                      float g = ((t.rgb() >> 8) & 0xFF) / 255f;
+                      float bl = (t.rgb() & 0xFF) / 255f;
+                      Vec3 center = box.getCenter();
+                      double dist = center.distanceTo(cam);
+
+                      if (cfg.fill) {
+                          fillBox(m, b, (float) box.minX, (float) box.minY, (float) box.minZ,
+                                  (float) box.maxX, (float) box.maxY, (float) box.maxZ, r, g, bl, fillAlpha);
+                      }
+                      if (cfg.outline) {
+                          float th = (float) Math.max(0.008, 0.002 * dist); // keeps lines ~2px wide at any distance
+                          outline(m, b, box, th, r, g, bl, 1f);
+                      }
+                      if (cfg.tracers) {
+                          float w = (float) Math.max(0.004, 0.0012 * dist);
+                          ribbon(m, b, start.x, start.y, start.z, center.x, center.y, center.z, w, r, g, bl, 0.85f);
+                      }
+                  }
+
+                  matrices.popPose();
+
+                  // ---- drawing phase
+                  draw(mc, b);
+              }
+
+              private static void outline(Matrix4fc m, BufferBuilder b, AABB bx, float t, float r, float g, float bl, float a) {
+                  float x0 = (float) bx.minX, y0 = (float) bx.minY, z0 = (float) bx.minZ;
+                  float x1 = (float) bx.maxX, y1 = (float) bx.maxY, z1 = (float) bx.maxZ;
+                  float[] ys = {y0, y1}, zs = {z0, z1}, xs = {x0, x1};
+
+                  for (float y : ys) for (float z : zs) // edges along X
+                      fillBox(m, b, x0 - t, y - t, z - t, x1 + t, y + t, z + t, r, g, bl, a);
+                  for (float x : xs) for (float z : zs) // edges along Y
+                      fillBox(m, b, x - t, y0 - t, z - t, x + t, y1 + t, z + t, r, g, bl, a);
+                  for (float x : xs) for (float y : ys) // edges along Z
+                      fillBox(m, b, x - t, y - t, z0 - t, x + t, y + t, z1 + t, r, g, bl, a);
+              }
+
+              /** A thin line drawn as two crossed quads (visible from any angle). */
+              private static void ribbon(Matrix4fc m, BufferBuilder b, double sx, double sy, double sz,
+                                         double ex, double ey, double ez, float w,
+                                         float r, float g, float bl, float a) {
+                  double dx = ex - sx, dy = ey - sy, dz = ez - sz;
+                  double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                  if (len < 1e-4) return;
+                  dx /= len; dy /= len; dz /= len;
+
+                  double ux = 0, uy = 1, uz = 0;
+                  if (Math.abs(dy) > 0.99) { ux = 1; uy = 0; }
+
+                  double p1x = dy * uz - dz * uy, p1y = dz * ux - dx * uz, p1z = dx * uy - dy * ux;
+                  double pl = Math.sqrt(p1x * p1x + p1y * p1y + p1z * p1z);
+                  p1x /= pl; p1y /= pl; p1z /= pl;
+                  double p2x = dy * p1z - dz * p1y, p2y = dz * p1x - dx * p1z, p2z = dx * p1y - dy * p1x;
+
+                  quad2(m, b, sx, sy, sz, ex, ey, ez, p1x * w, p1y * w, p1z * w, r, g, bl, a);
+                  quad2(m, b, sx, sy, sz, ex, ey, ez, p2x * w, p2y * w, p2z * w, r, g, bl, a);
+              }
+
+              /** One quad from start to end, offset +-(ox,oy,oz), emitted with both windings. */
+              private static void quad2(Matrix4fc m, BufferBuilder b, double sx, double sy, double sz,
+                                        double ex, double ey, double ez, double ox, double oy, double oz,
+                                        float r, float g, float bl, float a) {
+                  float[][] p = {
+                          {(float) (sx - ox), (float) (sy - oy), (float) (sz - oz)},
+                          {(float) (sx + ox), (float) (sy + oy), (float) (sz + oz)},
+                          {(float) (ex + ox), (float) (ey + oy), (float) (ez + oz)},
+                          {(float) (ex - ox), (float) (ey - oy), (float) (ez - oz)}};
+                  for (int i = 0; i < 4; i++) b.addVertex(m, p[i][0], p[i][1], p[i][2]).setColor(r, g, bl, a);
+                  for (int i = 3; i >= 0; i--) b.addVertex(m, p[i][0], p[i][1], p[i][2]).setColor(r, g, bl, a);
+              }
+
+              // Straight from Fabric's docs.
+              private static void fillBox(Matrix4fc positionMatrix, BufferBuilder buffer, float minX, float minY, float minZ,
+                                          float maxX, float maxY, float maxZ, float red, float green, float blue, float alpha) {
+                  // Front Face
+                  buffer.addVertex(positionMatrix, minX, minY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, minY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, maxY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, maxY, maxZ).setColor(red, green, blue, alpha);
+
+                  // Back face
+                  buffer.addVertex(positionMatrix, maxX, minY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, minY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, maxY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, maxY, minZ).setColor(red, green, blue, alpha);
+
+                  // Left face
+                  buffer.addVertex(positionMatrix, minX, minY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, minY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, maxY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, maxY, minZ).setColor(red, green, blue, alpha);
+
+                  // Right face
+                  buffer.addVertex(positionMatrix, maxX, minY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, minY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, maxY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, maxY, maxZ).setColor(red, green, blue, alpha);
+
+                  // Top face
+                  buffer.addVertex(positionMatrix, minX, maxY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, maxY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, maxY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, maxY, minZ).setColor(red, green, blue, alpha);
+
+                  // Bottom face
+                  buffer.addVertex(positionMatrix, minX, minY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, minY, minZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, maxX, minY, maxZ).setColor(red, green, blue, alpha);
+                  buffer.addVertex(positionMatrix, minX, minY, maxZ).setColor(red, green, blue, alpha);
+              }
+
+              // ---------------------------------------------------------------- drawing
+
+              private static void draw(Minecraft client, BufferBuilder buffer) {
+                  RenderPipeline pipeline = THROUGH_WALLS;
+
+                  MeshData builtBuffer = buffer.buildOrThrow();
+                  MeshData.DrawState drawParameters = builtBuffer.drawState();
+                  VertexFormat format = drawParameters.format();
+
+                  GpuBuffer vertices = upload(drawParameters, format, builtBuffer);
+
+                  GpuBuffer indices;
+                  VertexFormat.IndexType indexType;
+
+                  if (pipeline.getVertexFormatMode() == VertexFormat.Mode.QUADS) {
+                      // Sort the quads if there is translucency
+                      builtBuffer.sortQuads(ALLOCATOR, RenderSystem.getProjectionType().vertexSorting());
+                      indices = pipeline.getVertexFormat().uploadImmediateIndexBuffer(builtBuffer.indexBuffer());
+                      indexType = builtBuffer.drawState().indexType();
+                  } else {
+                      RenderSystem.AutoStorageIndexBuffer shapeIndexBuffer = RenderSystem.getSequentialBuffer(pipeline.getVertexFormatMode());
+                      indices = shapeIndexBuffer.getBuffer(drawParameters.indexCount());
+                      indexType = shapeIndexBuffer.type();
+                  }
+
+                  GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
+                          .writeTransform(RenderSystem.getModelViewMatrix(), COLOR_MODULATOR, MODEL_OFFSET, TEXTURE_MATRIX);
+
+                  try (RenderPass renderPass = RenderSystem.getDevice()
+                          .createCommandEncoder()
+                          .createRenderPass(() -> "storageesp render pass",
+                                  client.getMainRenderTarget().getColorTextureView(), OptionalInt.empty(),
+                                  client.getMainRenderTarget().getDepthTextureView(), OptionalDouble.empty())) {
+                      renderPass.setPipeline(pipeline);
+
+                      RenderSystem.bindDefaultUniforms(renderPass);
+                      renderPass.setUniform("DynamicTransforms", dynamicTransforms);
+
+                      renderPass.setVertexBuffer(0, vertices);
+                      renderPass.setIndexBuffer(indices, indexType);
+
+                      renderPass.drawIndexed(0 / format.getVertexSize(), 0, drawParameters.indexCount(), 1);
+                  }
+
+                  builtBuffer.close();
+
+                  // Rotate the vertex buffer so we are less likely to use buffers that the GPU is using
+                  vertexBuffer.rotate();
+              }
+
+              private static GpuBuffer upload(MeshData.DrawState drawParameters, VertexFormat format, MeshData builtBuffer) {
+                  int vertexBufferSize = drawParameters.vertexCount() * format.getVertexSize();
+
+                  if (vertexBuffer == null || vertexBuffer.size() < vertexBufferSize) {
+                      if (vertexBuffer != null) vertexBuffer.close();
+                      vertexBuffer = new MappableRingBuffer(() -> "storageesp vertex buffer",
+                              GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_MAP_WRITE, vertexBufferSize);
+                  }
+
+                  CommandEncoder commandEncoder = RenderSystem.getDevice().createCommandEncoder();
+
+                  try (GpuBuffer.MappedView mappedView = commandEncoder.mapBuffer(
+                          vertexBuffer.currentBuffer().slice(0, builtBuffer.vertexBuffer().remaining()), false, true)) {
+                      MemoryUtil.memCopy(builtBuffer.vertexBuffer(), mappedView.data());
+                  }
+
+                  return vertexBuffer.currentBuffer();
+              }
+          }
+          ESPEOF
+          mkdir -p src/main/java/com/storageesp
+          cat > src/main/java/com/storageesp/EspScreen.java <<'ESPEOF'
+          package com.storageesp;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.network.chat.Component;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.function.BooleanSupplier;
+          import java.util.function.Consumer;
+          import java.util.function.IntConsumer;
+          import java.util.function.IntSupplier;
+
+          /**
+           * Clean, flat config menu. Laid out in "virtual" coordinates (0,0 = panel top-left)
+           * and scaled down automatically if the window / GUI scale is too small.
+           */
+          public class EspScreen extends Screen {
+
+              private static final int W = 290, PAD = 16, HEADER_H = 52;
+
+              private static final int C_DIM = 0x99000000;
+              private static final int C_BG = 0xF2121318;
+              private static final int C_BORDER = 0xFF2A2D38;
+              private static final int C_HOVER = 0xFF1D2029;
+              private static final int C_ACCENT = 0xFF5B8CFF;
+              private static final int C_TEXT = 0xFFE8EAF0;
+              private static final int C_MUTED = 0xFF7F8594;
+              private static final int C_OFF = 0xFF3B3F4B;
+
+              private static final int[] PALETTE = {
+                      0xFFAA00, 0xFF4444, 0xAA55FF, 0xC98B4A, 0xFF66CC, 0x9AA0A6,
+                      0xFF7A33, 0x66CCFF, 0x55FF88, 0xFFFF55, 0xFFFFFF, 0x5B8CFF};
+
+              private final EspConfig cfg = EspConfig.get();
+              private final List<Row> rows = new ArrayList<>();
+              private Row dragging;
+              private int panelH;
+              private float scale = 1f;
+              private float ox, oy;
+
+              public EspScreen() {
+                  super(Component.literal("Storage ESP"));
+              }
+
+              // ------------------------------------------------------------------ layout
+
+              @Override
+              protected void init() {
+                  rows.clear();
+                  rows.add(new Toggle("Enabled", () -> cfg.enabled, v -> cfg.enabled = v));
+                  rows.add(new Header("RENDER"));
+                  rows.add(new Toggle("Outline", () -> cfg.outline, v -> cfg.outline = v));
+                  rows.add(new Toggle("Fill", () -> cfg.fill, v -> cfg.fill = v));
+                  rows.add(new Toggle("Tracers", () -> cfg.tracers, v -> cfg.tracers = v));
+                  rows.add(new Slider("Range", 16, 256, () -> cfg.range, v -> cfg.range = v, " blocks"));
+                  rows.add(new Slider("Fill opacity", 5, 60, () -> cfg.fillOpacity, v -> cfg.fillOpacity = v, "%"));
+                  rows.add(new Header("STORAGE  (click swatch to change color)"));
+                  for (StorageType t : StorageType.values()) rows.add(new TypeRow(t));
+
+                  int y = HEADER_H;
+                  for (Row r : rows) {
+                      r.y = y;
+                      y += r.h;
+                  }
+                  panelH = y + PAD;
+
+                  scale = Math.min(1f, (height - 12f) / panelH);
+                  ox = (width - W * scale) / 2f;
+                  oy = (height - panelH * scale) / 2f;
+              }
+
+              @Override
+              public void removed() {
+                  EspConfig.save();
+                  StorageEspMod.TARGETS.clear(); // force a fresh scan with the new settings
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+
+              // ------------------------------------------------------------------ render
+
+              @Override
+              public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                  g.fill(0, 0, width, height, C_DIM);
+
+                  g.pose().pushMatrix();
+                  g.pose().translate(ox, oy);
+                  g.pose().scale(scale, scale);
+
+                  double mx = (mouseX - ox) / scale;
+                  double my = (mouseY - oy) / scale;
+
+                  // panel
+                  g.fill(-1, -1, W + 1, panelH + 1, C_BORDER);
+                  g.fill(0, 0, W, panelH, C_BG);
+                  g.fill(0, 0, W, 2, C_ACCENT);
+
+                  // title
+                  g.drawString(font, "Storage ESP", PAD, 16, C_TEXT, false);
+                  g.drawString(font, "see containers through walls", PAD, 29, C_MUTED, false);
+                  g.fill(PAD, HEADER_H - 6, W - PAD, HEADER_H - 5, C_BORDER);
+
+                  for (Row r : rows) r.draw(g, mx, my);
+
+                  g.pose().popMatrix();
+              }
+
+              // ------------------------------------------------------------------- input
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                  double mx = (event.x() - ox) / scale;
+                  double my = (event.y() - oy) / scale;
+                  if (event.button() == 0) {
+                      for (Row r : rows) {
+                          if (r.hit(mx, my)) {
+                              r.click(mx, my);
+                              dragging = r;
+                              return true;
+                          }
+                      }
+                  }
+                  return super.mouseClicked(event, doubleClick);
+              }
+
+              @Override
+              public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
+                  if (dragging != null) {
+                      dragging.drag((event.x() - ox) / scale);
+                      return true;
+                  }
+                  return super.mouseDragged(event, dragX, dragY);
+              }
+
+              @Override
+              public boolean mouseReleased(MouseButtonEvent event) {
+                  dragging = null;
+                  return super.mouseReleased(event);
+              }
+
+              // -------------------------------------------------------------------- rows
+
+              private abstract class Row {
+                  int y;
+                  int h;
+
+                  Row(int h) {
+                      this.h = h;
+                  }
+
+                  abstract void draw(GuiGraphics g, double mx, double my);
+
+                  void click(double mx, double my) {}
+
+                  void drag(double mx) {}
+
+                  boolean hit(double mx, double my) {
+                      return mx >= PAD - 6 && mx <= W - PAD + 6 && my >= y && my < y + h;
+                  }
+
+                  void hover(GuiGraphics g, double mx, double my) {
+                      if (hit(mx, my)) g.fill(PAD - 6, y, W - PAD + 6, y + h, C_HOVER);
+                  }
+              }
+
+              private class Header extends Row {
+                  final String text;
+
+                  Header(String text) {
+                      super(24);
+                      this.text = text;
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, double mx, double my) {
+                      g.drawString(font, text, PAD, y + 12, C_MUTED, false);
+                  }
+
+                  @Override
+                  boolean hit(double mx, double my) {
+                      return false;
+                  }
+              }
+
+              private class Toggle extends Row {
+                  final String label;
+                  final BooleanSupplier get;
+                  final Consumer<Boolean> set;
+
+                  Toggle(String label, BooleanSupplier get, Consumer<Boolean> set) {
+                      super(22);
+                      this.label = label;
+                      this.get = get;
+                      this.set = set;
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, double mx, double my) {
+                      hover(g, mx, my);
+                      g.drawString(font, label, PAD, y + 7, C_TEXT, false);
+                      drawSwitch(g, W - PAD - 26, y + 5, get.getAsBoolean());
+                  }
+
+                  @Override
+                  void click(double mx, double my) {
+                      set.accept(!get.getAsBoolean());
+                  }
+              }
+
+              private class Slider extends Row {
+                  final String label, suffix;
+                  final int min, max;
+                  final IntSupplier get;
+                  final IntConsumer set;
+
+                  Slider(String label, int min, int max, IntSupplier get, IntConsumer set, String suffix) {
+                      super(32);
+                      this.label = label;
+                      this.min = min;
+                      this.max = max;
+                      this.get = get;
+                      this.set = set;
+                      this.suffix = suffix;
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, double mx, double my) {
+                      hover(g, mx, my);
+                      int v = get.getAsInt();
+                      g.drawString(font, label, PAD, y + 5, C_TEXT, false);
+                      String val = v + suffix;
+                      g.drawString(font, val, W - PAD - font.width(val), y + 5, C_MUTED, false);
+
+                      int tx = PAD, tw = W - PAD * 2, ty = y + 21;
+                      g.fill(tx, ty, tx + tw, ty + 3, C_OFF);
+                      int fw = Math.round(tw * (v - min) / (float) (max - min));
+                      g.fill(tx, ty, tx + fw, ty + 3, C_ACCENT);
+                      g.fill(tx + fw - 2, ty - 3, tx + fw + 2, ty + 6, 0xFFFFFFFF);
+                  }
+
+                  @Override
+                  void click(double mx, double my) {
+                      drag(mx);
+                  }
+
+                  @Override
+                  void drag(double mx) {
+                      int tx = PAD, tw = W - PAD * 2;
+                      double t = Math.max(0, Math.min(1, (mx - tx) / tw));
+                      set.accept((int) Math.round(min + t * (max - min)));
+                  }
+              }
+
+              private class TypeRow extends Row {
+                  final StorageType type;
+
+                  TypeRow(StorageType type) {
+                      super(20);
+                      this.type = type;
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, double mx, double my) {
+                      hover(g, mx, my);
+                      int rgb = cfg.color(type);
+                      boolean on = cfg.isOn(type);
+                      int a = on ? 0xFF000000 : 0x66000000;
+
+                      g.fill(PAD, y + 4, PAD + 12, y + 16, C_BORDER);
+                      g.fill(PAD + 1, y + 5, PAD + 11, y + 15, a | (rgb & 0xFFFFFF));
+                      g.drawString(font, type.label, PAD + 20, y + 6, on ? C_TEXT : C_MUTED, false);
+                      drawSwitch(g, W - PAD - 26, y + 4, on);
+                  }
+
+                  @Override
+                  void click(double mx, double my) {
+                      if (mx < PAD + 16) { // swatch -> cycle color
+                          int cur = cfg.color(type) & 0xFFFFFF;
+                          int idx = -1;
+                          for (int i = 0; i < PALETTE.length; i++) if (PALETTE[i] == cur) idx = i;
+                          cfg.setColor(type, PALETTE[(idx + 1) % PALETTE.length]);
+                      } else {
+                          cfg.setOn(type, !cfg.isOn(type));
+                      }
+                  }
+              }
+
+              private static void drawSwitch(GuiGraphics g, int x, int y, boolean on) {
+                  g.fill(x, y, x + 26, y + 12, on ? C_ACCENT : C_OFF);
+                  int kx = on ? x + 16 : x + 2;
+                  g.fill(kx, y + 2, kx + 8, y + 10, 0xFFFFFFFF);
+              }
+          }
+          ESPEOF
+          echo '--- project files ---'
+          find . -type f | sort
+
+      - name: Build
+        run: |
+          cd proj
+          gradle build --no-daemon
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: storageesp-1.21.11-jar
+          path: proj/build/libs/storageesp-*[0-9].jar
